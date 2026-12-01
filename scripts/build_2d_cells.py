@@ -11,11 +11,16 @@ Output (data/parquet/):
   cells_geohash_points.parquet   — osm_id, precision, geohash
   cells_quadkey_points.parquet   — osm_id, zoom, quadkey
   cells_morton2d_points.parquet  — osm_id, zoom, key_u64
+  cells_healpix_points.parquet   — osm_id, depth, ipix (NESTED, uint64)
 
   cells_h3_poly.parquet          — osm_id, resolution, h3_cell  (bbox cover)
   cells_geohash_poly.parquet     — osm_id, precision, geohash   (bbox cover)
   cells_quadkey_poly.parquet     — osm_id, zoom, quadkey        (bbox cover)
   cells_morton2d_poly.parquet    — osm_id, zoom, key_u64        (bbox cover)
+  cells_healpix_poly.parquet     — osm_id, depth, ipix          (bbox cover, zone_search)
+
+`--only healpix` builds just the two HEALPix tables, reading the already prepared
+points_with_bbox.geoparquet / poly_with_bbox.geoparquet (no PostgreSQL, no raw GeoJSON).
 
 Also writes flat bbox GeoParquet for DuckDB spatial / RTREE bench:
   data/prepared/points_with_bbox.geoparquet
@@ -24,6 +29,7 @@ Also writes flat bbox GeoParquet for DuckDB spatial / RTREE bench:
 
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -41,14 +47,16 @@ from cng_spatial_index.config import (
     CELLS_QUADKEY_POINTS_PARQUET, CELLS_MORTON2D_POINTS_PARQUET,
     CELLS_H3_POLY_PARQUET, CELLS_GEOHASH_POLY_PARQUET,
     CELLS_QUADKEY_POLY_PARQUET, CELLS_MORTON2D_POLY_PARQUET,
+    CELLS_HEALPIX_POINTS_PARQUET, CELLS_HEALPIX_POLY_PARQUET,
     BBOX_POINTS_GEOPARQUET, BBOX_POLY_GEOPARQUET,
-    H3_RESOLUTIONS, GEOHASH_PRECISIONS, QUADKEY_ZOOMS, MORTON2D_XY_Z,
+    H3_RESOLUTIONS, GEOHASH_PRECISIONS, QUADKEY_ZOOMS, MORTON2D_XY_Z, HEALPIX_DEPTHS,
     DEFAULT_ROW_GROUP_SIZE,
 )
 from cng_spatial_index.h3_key import h3_encode_point, h3_encode_bbox
 from cng_spatial_index.geohash_key import geohash_encode, geohash_encode_bbox
 from cng_spatial_index.quadkey import quadkey_encode, quadkey_encode_bbox
-from cng_spatial_index.morton2d import morton2d_encode, key_ranges_from_cells
+from cng_spatial_index.morton2d import morton2d_encode
+from cng_spatial_index.healpix_key import healpix_encode_points, healpix_bbox_cells
 from cng_spatial_index.zfxy import zfxy_x as tile_x_fn, zfxy_y as tile_y_fn
 
 
@@ -168,6 +176,55 @@ def build_morton2d_poly(gdf: gpd.GeoDataFrame) -> pd.DataFrame:
 
 
 # -----------------------------------------------------------------------
+# HEALPix (NESTED) — reads the flat bbox tables, so it can run without raw data
+# -----------------------------------------------------------------------
+
+def build_healpix_points(bbox_df: pd.DataFrame) -> pd.DataFrame:
+    """One row per (point, depth). Points have xmin == xmax, ymin == ymax."""
+    lon = bbox_df["xmin"].to_numpy()
+    lat = bbox_df["ymin"].to_numpy()
+    parts = []
+    for depth in HEALPIX_DEPTHS:
+        parts.append(pd.DataFrame({
+            "osm_id": bbox_df["osm_id"].to_numpy(),
+            "depth": np.uint8(depth),
+            "ipix": healpix_encode_points(lon, lat, depth),
+        }))
+    return pd.concat(parts, ignore_index=True)
+
+
+def build_healpix_poly(bbox_df: pd.DataFrame) -> pd.DataFrame:
+    """Flat (single-depth) zone_search cover of each building bbox, per depth."""
+    b = bbox_df[["osm_id", "xmin", "ymin", "xmax", "ymax"]].to_numpy()
+    ids, depths, cells = [], [], []
+    for depth in HEALPIX_DEPTHS:
+        print(f"  HEALPix poly depth={depth}…")
+        for osm_id, x0, y0, x1, y1 in b:
+            ipix, _ = healpix_bbox_cells(x0, y0, x1, y1, depth, flat=True)
+            ids.append(np.full(len(ipix), osm_id, dtype=np.int64))
+            depths.append(np.full(len(ipix), depth, dtype=np.uint8))
+            cells.append(ipix)
+    return pd.DataFrame({
+        "osm_id": np.concatenate(ids),
+        "depth": np.concatenate(depths),
+        "ipix": np.concatenate(cells).astype(np.uint64),
+    })
+
+
+def build_healpix_tables() -> None:
+    print("\n=== HEALPix cell tables ===")
+    pts = pd.read_parquet(BBOX_POINTS_GEOPARQUET, columns=["osm_id", "xmin", "ymin"])
+    print(f"  {len(pts):,} points (from {BBOX_POINTS_GEOPARQUET.name})")
+    df = build_healpix_points(pts)
+    _write_parquet(df, CELLS_HEALPIX_POINTS_PARQUET, ["depth", "ipix"])
+
+    poly = pd.read_parquet(BBOX_POLY_GEOPARQUET, columns=["osm_id", "xmin", "ymin", "xmax", "ymax"])
+    print(f"  {len(poly):,} buildings (from {BBOX_POLY_GEOPARQUET.name})")
+    df = build_healpix_poly(poly)
+    _write_parquet(df, CELLS_HEALPIX_POLY_PARQUET, ["depth", "ipix"])
+
+
+# -----------------------------------------------------------------------
 # Flat bbox GeoParquet for DuckDB spatial / RTREE
 # -----------------------------------------------------------------------
 
@@ -184,6 +241,16 @@ def build_bbox_geoparquet(gdf: gpd.GeoDataFrame, path: Path) -> None:
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--only", choices=["healpix"],
+                    help="build only this scheme from the prepared bbox GeoParquet")
+    args = ap.parse_args()
+    if args.only == "healpix":
+        PARQUET_DIR.mkdir(parents=True, exist_ok=True)
+        build_healpix_tables()
+        print("\nDone.")
+        return
+
     PARQUET_DIR.mkdir(parents=True, exist_ok=True)
     PREPARED_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -236,6 +303,8 @@ def main() -> None:
     print("Building Morton2D poly cells…")
     df = build_morton2d_poly(poly)
     _write_parquet(df, CELLS_MORTON2D_POLY_PARQUET, ["zoom", "key_u64"])
+
+    build_healpix_tables()
 
     print("\nDone.")
 

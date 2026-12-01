@@ -72,6 +72,7 @@ H3_RESOLUTIONS    = [7, 8, 9, 10]
 GEOHASH_PRECISIONS = [5, 6, 7, 8]
 QUADKEY_ZOOMS     = [15, 17, 19]
 MORTON2D_XY_Z     = 19   # tile zoom used for local_x/local_y normalization
+HEALPIX_DEPTHS    = [13, 14, 15, 16, 17]   # NESTED depth; cell width ~800 m (13) .. ~50 m (17)
 
 # Raw point export
 POINTS_GEOJSON = RAW_DIR / "points_taito.geojson"
@@ -81,12 +82,14 @@ CELLS_H3_POINTS_PARQUET       = PARQUET_DIR / "cells_h3_points.parquet"
 CELLS_GEOHASH_POINTS_PARQUET  = PARQUET_DIR / "cells_geohash_points.parquet"
 CELLS_QUADKEY_POINTS_PARQUET  = PARQUET_DIR / "cells_quadkey_points.parquet"
 CELLS_MORTON2D_POINTS_PARQUET = PARQUET_DIR / "cells_morton2d_points.parquet"
+CELLS_HEALPIX_POINTS_PARQUET  = PARQUET_DIR / "cells_healpix_points.parquet"
 
 # 2D cell Parquet tables (polygons / buildings)
 CELLS_H3_POLY_PARQUET       = PARQUET_DIR / "cells_h3_poly.parquet"
 CELLS_GEOHASH_POLY_PARQUET  = PARQUET_DIR / "cells_geohash_poly.parquet"
 CELLS_QUADKEY_POLY_PARQUET  = PARQUET_DIR / "cells_quadkey_poly.parquet"
 CELLS_MORTON2D_POLY_PARQUET = PARQUET_DIR / "cells_morton2d_poly.parquet"
+CELLS_HEALPIX_POLY_PARQUET  = PARQUET_DIR / "cells_healpix_poly.parquet"
 
 # Flat bbox-columns GeoParquet (for DuckDB spatial + RTREE bench)
 BBOX_POINTS_GEOPARQUET = PREPARED_DIR / "points_with_bbox.geoparquet"

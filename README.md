@@ -37,7 +37,7 @@ PostgreSQL / PostGIS 上で GiST / SP-GiST / BRIN / H3 / GeoHash / Q3C / HEALPix
 
 詳細: [`experiments/duckdb-geoparquet-2d/README.md`](experiments/duckdb-geoparquet-2d/README.md)
 
-### 比較する 5 つの scheme
+### 比較する 6 つの scheme
 
 | scheme | key | sort key | 特徴 |
 |--------|-----|----------|------|
@@ -45,12 +45,13 @@ PostgreSQL / PostGIS 上で GiST / SP-GiST / BRIN / H3 / GeoHash / Q3C / HEALPix
 | **GeoHash** | Base32 文字列 | (precision, geohash) | 文字列プレフィックス局所性 |
 | **Quadkey** | Web Mercator タイル文字列 | (zoom, quadkey) | Web 地図タイルと完全互換 |
 | **Morton2D** | uint64 Z-order key | (zoom, key_u64) | single sorted key、box query で OR ranges |
+| **HEALPix** | uint64 NESTED ipix（cdshealpix） | (depth, ipix) | 球面上の等面積、depth=13–17、被覆を BETWEEN 区間に |
 | **bbox-cols** | xmin/ymin/xmax/ymax | (xmin) | Parquet column statistics で自動 pruning |
 
 ### クエリ種別
 
 - **viewport**: 矩形範囲内の点・建物を返す（0.01° / 0.05° / 0.1° 幅）
-- **radius**: 中心点から半径 r 内の点（H3 grid_disk 近似）（500 m / 1,000 m / 2,000 m）
+- **radius**: 中心点から半径 r 内の点（H3 は grid_disk 近似、HEALPix は cone_search の被覆）（500 m / 1,000 m / 2,000 m）
 
 ### 実測結果サマリ（台東区 OSM 25,821 点 / 36,521 建物）
 
@@ -82,6 +83,23 @@ PostgreSQL / PostGIS 上で GiST / SP-GiST / BRIN / H3 / GeoHash / Q3C / HEALPix
 2. **IN 述語は ~500 cells 超で線形劣化する。** 大 viewport × 高解像度で GeoHash prec=8: 539 ms、Quadkey z=19: 92 ms に到達。
 3. **各 scheme のスイートスポット:** H3 res=8–9 / GeoHash prec=6–7 / Quadkey z=15–17 が 2–11 ms 以内。
 4. **Morton2D（BETWEEN ranges）は IN overhead を回避でき最大 252 ranges で 10 ms 以内。** 3D Morton より大幅に良好。
+5. **HEALPix は被覆を区間に分ければ recall 1.0、四隅の min/max 1 区間（naive）では取りこぼす。** 下の表を参照。
+
+#### HEALPix（2026-12-01 の実行 `20261201T032300Z`、比較対象も同じ実行の値）
+
+vp=0.01°（約 1 km 四方、真値は bbox_cols の 3,400 点）:
+
+| scheme | 解像度 | n_ranges / n_cells | count | recall | 偽陽性率 | avg_ms |
+|--------|--------|--------------------|-------|--------|----------|--------|
+| bbox_cols | — | — | 3,400 | 1.0 | 0 | 2.5 |
+| HEALPix | d=15 (≈200 m) | 11 ranges | 5,038 | 1.0 | 0.33 | 2.7 |
+| HEALPix | d=17 (≈50 m) | 43 ranges | 3,787 | 1.0 | 0.10 | 5.3 |
+| HEALPix naive | d=17 | 1 range | 16,067 | **0.850** | 0.82 | 3.4 |
+| Morton2D | z=19 | 8 ranges | 3,874 | 1.0 | 0.12 | 1.8 |
+| H3 | res=10 | 71 cells | 3,349 | 0.950 | 0.04 | 2.4 |
+
+- naive（study-pg-spatial-index の `systems/healpix/bench/points/*.sql` と同じ、bbox 四隅の ipix の min/max を 1 区間）は、depth 13–17 のどれでも vp=0.01° の点の 15%、建物の 13%、r=500 m の点の 13% を取りこぼした。NEST の格子が経緯度の軸に対して斜めで、箱の四隅が ipix の最小・最大にならないため。同時に偽陽性率も 72–84% と高い。
+- 区間数は depth を 1 上げるごとにほぼ倍になり、vp=0.10° の d=17 は 423 区間・28.6 ms（Morton2D z=19 の 252 区間・10.2 ms より遅い）。
 
 詳細: [`experiments/duckdb-geoparquet-2d/README.md`](experiments/duckdb-geoparquet-2d/README.md)
 
@@ -93,6 +111,13 @@ make prepare-2d
 
 # 2D ベンチマーク
 make bench-2d
+
+# HEALPix だけ（準備済みの data/prepared/*_with_bbox.geoparquet を読む、PostgreSQL 不要）
+make prepare-healpix
+make bench-healpix
+
+# テスト
+make test
 ```
 
 ---
@@ -200,6 +225,7 @@ study-cng-spatial-index/
     geohash_key.py          GeoHash encode + BFS bbox cover
     quadkey.py              Quadkey encode（mercantile）
     morton2d.py             2D Z-order key
+    healpix_key.py          HEALPix NESTED ipix と被覆の区間化（cdshealpix）
     zfxy.py                 zfxy 3D key 関数
     zxy_heightbin.py        zxy + height bin key 関数
     morton3d.py             3D Morton key（bit interleave）
@@ -220,6 +246,8 @@ study-cng-spatial-index/
   experiments/
     duckdb-geoparquet-2d/       2D インデックス比較実験
     duckdb-geoparquet-3d-route/ 3D route 探索実験
+  tests/
+    test_healpix_key.py         HEALPix の被覆・区間・naive の取りこぼし
 ```
 
 ## 制約

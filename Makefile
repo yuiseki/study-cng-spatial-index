@@ -1,4 +1,5 @@
-.PHONY: install prepare prepare-2d bench-corridor bench-route bench-2d summarize all clean
+.PHONY: install prepare prepare-2d bench-corridor bench-route bench-2d summarize all clean \
+        prepare-healpix bench-healpix test
 
 install:
 	uv sync
@@ -35,6 +36,19 @@ bench-2d:
 	uv run python scripts/run_2d_bench.py
 
 all-2d: prepare-2d bench-2d
+
+# HEALPix only: reads data/prepared/*_with_bbox.geoparquet (no PostgreSQL needed).
+# LIMIT caps memory/CPU; override with `make LIMIT= ...` where systemd-run is unavailable.
+LIMIT ?= systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 -p CPUQuota=400% --
+
+prepare-healpix:
+	$(LIMIT) uv run python scripts/build_2d_cells.py --only healpix
+
+bench-healpix:
+	$(LIMIT) uv run python scripts/run_2d_bench.py --only healpix
+
+test:
+	$(LIMIT) uv run pytest -q
 
 clean:
 	rm -rf data/raw/*.geojson data/prepared/*.parquet data/prepared/*.geoparquet \
